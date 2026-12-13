@@ -19,11 +19,13 @@ on:
     paths:
       - "Pad6.py"
       - "pad6logo.ico"
+      - "packaging/appimage/**"
       - ".github/workflows/release.yml"
   pull_request:
     paths:
       - "Pad6.py"
       - "pad6logo.ico"
+      - "packaging/appimage/**"
       - ".github/workflows/release.yml"
   workflow_dispatch:
     inputs:
@@ -278,6 +280,28 @@ jobs:
           compression-level: 0
 
   # The Android APK, built by the Android workflow, only for a release.
+  # Linux AppImage, built in an AlmaLinux 8 container (glibc 2.28) and
+  # started on several distros before it is kept.
+  appimage:
+    name: Build linux-x64 AppImage
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Build
+        run: |
+          if [[ -n "$RELEASE_TAG" ]]; then export VERSION_OVERRIDE="${RELEASE_TAG#v}"; fi
+          ./packaging/appimage/build.sh
+      - name: Smoke test on several distros
+        run: ./packaging/appimage/smoke-test.sh out/*.AppImage
+      - uses: actions/upload-artifact@v6
+        with:
+          name: linux-x64-appimage
+          path: out/*
+          retention-days: 7
+          compression-level: 0
+
   android:
     name: Android APK
     if: inputs.tag != '' || startsWith(github.ref, 'refs/tags/v')
@@ -287,7 +311,7 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: [build, android]
+    needs: [build, appimage, android]
     # Same condition as RELEASE_TAG being set (a job-level if cannot read env).
     if: inputs.tag != '' || startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
@@ -344,13 +368,14 @@ jobs:
           | \`Pad6-$RELEASE_TAG-windows-x64.zip\` | Windows 10/11, 64-bit |
           | \`Pad6-$RELEASE_TAG-macos-arm64.zip\` | Macs with Apple Silicon (M1 and later) |
           | \`Pad6-$RELEASE_TAG-macos-x64.zip\` | Intel Macs |
-          | \`Pad6-$RELEASE_TAG-linux-x64.tar.gz\` | 64-bit Linux |
+          | \`Pad6-v*-x86_64.AppImage\` | 64-bit Linux, any distro: \`chmod +x\` and run (recommended) |
+          | \`Pad6-$RELEASE_TAG-linux-x64.tar.gz\` | 64-bit Linux, needs PortAudio from the distro |
           | \`Pad6-$RELEASE_TAG-android.apk\` | Android phones (Android 11 or newer), installed outside the Play Store |
 
           **First launch:**
           - **Windows:** SmartScreen may warn about an unsigned app. Choose "Run anyway".
           - **macOS:** the app is not signed with an Apple certificate. Right-click it, choose **Open**, then **Open** again (on macOS 15 and later, allow it under System Settings → Privacy & Security).
-          - **Linux:** audio playback needs PortAudio from your distribution, e.g. \`sudo apt install libportaudio2\`.
+          - **Linux:** the AppImage needs nothing else. The tar.gz needs PortAudio from your distribution, e.g. \`sudo apt install libportaudio2\`.
           - **Android:** open the APK on the phone and allow installing from that source when asked. See android/README.md.
           EOF
           fi
