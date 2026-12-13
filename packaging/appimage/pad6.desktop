@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Pad6
+Comment=Files manager for the Roland AIRA P-6
+Exec=Pad6
+Icon=pad6
+Categories=AudioVideo;Audio;
+Terminal=false

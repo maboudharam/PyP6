@@ -298,6 +298,7 @@ itself, pydub, sounddevice/soundfile, and **ffmpeg / ffprobe**:
 | `Pad6-vX.Y.Z-windows-x64.zip` | Windows 10/11, 64-bit |
 | `Pad6-vX.Y.Z-macos-arm64.zip` | Macs with Apple Silicon (M1 and later) |
 | `Pad6-vX.Y.Z-macos-x64.zip` | Intel Macs |
+| `Pad6-vX.Y.Z-x86_64.AppImage` | 64-bit Linux, any distro (recommended) |
 | `Pad6-vX.Y.Z-linux-x64.tar.gz` | 64-bit Linux |
 
 **Windows:** unzip and double-click `Pad6.exe`. SmartScreen or your
@@ -311,7 +312,13 @@ later: try to open it once, then allow it under System Settings → Privacy
 & Security → "Open Anyway"). Alternatively, in Terminal:
 `xattr -dr com.apple.quarantine /Applications/Pad6.app`.
 
-**Linux:** unpack and run `./Pad6`. Audio playback needs the PortAudio
+**Linux (AppImage):** `chmod +x Pad6-*.AppImage` and run it - nothing to
+install, audio included. For a menu entry and update checks, open it with
+[Gear Lever](https://flathub.org/apps/it.mijorus.gearlever) or AppImageLauncher.
+Without FUSE, run it with `--appimage-extract-and-run`.
+To build it locally (Docker): `./packaging/appimage/build.sh`.
+
+**Linux (tar.gz):** unpack and run `./Pad6`. Audio playback needs the PortAudio
 library from your distribution (`sudo apt install libportaudio2` on
 Debian/Ubuntu, `sudo dnf install portaudio` on Fedora); everything else is
 inside the file.
