@@ -52,6 +52,7 @@ import queue
 import colorsys
 import re
 import zlib
+import hashlib
 import struct
 import base64
 import lzma
@@ -5004,6 +5005,10 @@ def compact_peak_envelope(path):
     cached = _COMPACT_PEAK_CACHE.get(path)
     if cached and cached[0] == mtime:
         return cached[1]
+    stored = _load_peaks_from_disk(path, mtime)
+    if stored is not None:
+        _COMPACT_PEAK_CACHE[path] = (mtime, stored)
+        return stored
     try:
         data, _fs = sf.read(path, dtype="float32")
     except Exception:
@@ -5029,7 +5034,114 @@ def compact_peak_envelope(path):
     if len(_COMPACT_PEAK_CACHE) > 200:
         _COMPACT_PEAK_CACHE.clear()
     _COMPACT_PEAK_CACHE[path] = (mtime, env)
+    _store_peaks_on_disk(path, mtime, env)
     return env
+
+
+# The in-memory cache above is bounded at 200 and dies with the process, so
+# every start re-read every file. These two put the same envelopes on disk,
+# where they survive a restart and outlive the 200-entry ceiling. The stored
+# form is int16, the same quantisation the wavetable collections use: the
+# error is a fraction of one pixel at any size these are drawn at, and it
+# halves the file.
+PEAK_CACHE_DIR = os.path.join(TEMP_DIR, "peaks")
+_PEAK_CACHE_MAGIC = b"P6PK1"
+
+
+def _peak_cache_file(path):
+    """One file per sample, named after a digest of its absolute path.
+
+    A single index file would have to be rewritten on every entry and
+    read whole on every miss, and two windows filling thumbnails at once
+    would be writing to it at the same time. Separate files need no
+    locking: each is written once and only ever read after that.
+    """
+    key = hashlib.sha1(os.path.abspath(path).encode("utf-8", "replace")).hexdigest()
+    return os.path.join(PEAK_CACHE_DIR, key + ".pk")
+
+
+def _load_peaks_from_disk(path, mtime):
+    """The stored envelope for `path`, or None if there is none for this
+    version of the file. A stale entry is simply a miss - the caller
+    recomputes and overwrites it."""
+    try:
+        with open(_peak_cache_file(path), "rb") as f:
+            blob = f.read()
+    except Exception:
+        return None
+    try:
+        head = len(_PEAK_CACHE_MAGIC) + 8
+        if len(blob) < head or not blob.startswith(_PEAK_CACHE_MAGIC):
+            return None
+        (stored,) = struct.unpack("<d", blob[len(_PEAK_CACHE_MAGIC):head])
+        # Exact match required. A file edited in place keeps its path, and
+        # showing yesterday's shape for today's audio is worse than the
+        # read it would have saved.
+        if abs(stored - mtime) > 1e-6:
+            return None
+        q = np.frombuffer(blob[head:], dtype="<i2")
+        if len(q) < 2 or len(q) % 2:
+            return None
+        return (q.astype("float32") / 32767.0)
+    except Exception:
+        return None
+
+
+def _store_peaks_on_disk(path, mtime, env):
+    """Best effort, and silent. A cache that cannot be written is a cache
+    that is slow, not a program that fails."""
+    try:
+        os.makedirs(PEAK_CACHE_DIR, exist_ok=True)
+        q = np.clip(np.asarray(env, dtype="float32"), -1.0, 1.0)
+        q = np.round(q * 32767.0).astype("<i2")
+        dest = _peak_cache_file(path)
+        # Written beside the target and moved into place, so a reader can
+        # never open one that is half-written.
+        tmp = dest + f".{os.getpid()}.part"
+        with open(tmp, "wb") as f:
+            f.write(_PEAK_CACHE_MAGIC + struct.pack("<d", mtime) + q.tobytes())
+        os.replace(tmp, dest)
+    except Exception:
+        pass
+
+
+def make_peak_thumbnail(env, color, width=None, height=None):
+    """A waveform thumbnail for one row of a file list, or None.
+
+    Built as one rectangle per pixel column and handed to the same glyph
+    renderer the folder and note icons use, so it comes out as a
+    transparent PNG in the theme's colour. Transparency is the point: the
+    row behind it changes colour when it is selected, and a thumbnail with
+    a baked-in background would sit on a selected row as a visible patch
+    of the wrong grey.
+    """
+    try:
+        if env is None or len(env) < 2:
+            return None
+        w = int(width or sc(44))
+        h = int(height or sc(15))
+        if w < 4 or h < 3:
+            return None
+        pairs = len(env) // 2
+        mid = (h - 1) / 2.0
+        rects = []
+        for x in range(w):
+            lo_i = (x * pairs) // w
+            hi_i = max(((x + 1) * pairs) // w, lo_i + 1)
+            seg = env[2 * lo_i:2 * hi_i]
+            top = max(-1.0, min(1.0, float(seg.max())))
+            bot = max(-1.0, min(1.0, float(seg.min())))
+            y0 = int(round(mid - top * mid))
+            y1 = int(round(mid - bot * mid))
+            if y1 < y0:
+                y0, y1 = y1, y0
+            # +1 so silence is still a line rather than nothing at all -
+            # an empty row would read as "not loaded yet".
+            rects.append((x, max(0, y0), x + 1, min(h, y1 + 1)))
+        return _glyph_photoimage(w, h, rects, color)
+    except Exception as e:
+        print(f"Could not build a waveform thumbnail: {e}")
+        return None
 
 
 def find_zero_crossing(data, target_idx, search_radius):
@@ -7563,7 +7675,170 @@ class LastClickMixin:
         return sel[-1]      # set from code, never clicked: take the newest
 
 
-class AudioPreviewDialog(LastClickMixin, WaveZoomMixin, FolderNavMixin, tk.Toplevel):
+class WaveThumbnailMixin:
+    """Waveform thumbnails in a file list, filled in after it is on screen.
+
+    Used by both browsers that show samples - the load dialog and the chop
+    window. They have the same list: a ttk.Treeview whose "#0" column
+    already carries a per-row image, which is what makes this a swap of
+    the generic glyph rather than a new column.
+
+    The host supplies `self.listbox` and fills `self._thumb_paths` as it
+    builds its rows; everything else lives here. Reading a folder of
+    samples end to end takes far longer than listing it, so the list never
+    waits: rows start with the generic glyph and are replaced in place.
+    """
+
+    THUMB_POLL_MS = 150
+    THUMBS_PER_TICK = 12
+
+    def _visible_iids(self):
+        """The rows currently on screen.
+
+        Asking every row whether it is visible would be one call per file,
+        and a sample folder can hold thousands. This is bounded by the
+        height of the widget instead - one probe per row it can show - so
+        it costs the same whether the folder holds twenty files or twenty
+        thousand.
+        """
+        try:
+            height = self.listbox.winfo_height()
+        except tk.TclError:
+            return []
+        step = max(8, int(sc(22)))
+        out, seen = [], set()
+        for y in range(0, max(height, 1), step):
+            try:
+                iid = self.listbox.identify_row(y)
+            except tk.TclError:
+                break
+            if iid and iid not in seen:
+                seen.add(iid)
+                out.append(iid)
+        return out
+
+    def _start_thumbnails(self):
+        if not self._thumb_paths or self._thumb_stop.is_set():
+            return
+        if self._thumb_worker is None or not self._thumb_worker.is_alive():
+            self._thumb_worker = threading.Thread(
+                target=self._thumb_loop, name="pyp6-thumbs", daemon=True)
+            self._thumb_worker.start()
+        if self._thumb_poll is None:
+            self._thumb_tick()
+
+    def _thumb_tick(self):
+        """Queues what is on screen, shows what has come back.
+
+        A poll rather than bindings on the scrollbar, the wheel and the
+        arrow keys: each of those would have to be kept in step with the
+        others, and any one of them missed would leave rows blank until
+        something else moved the view. This is right whatever moved it,
+        and costs a handful of calls six times a second.
+        """
+        self._thumb_poll = None
+        if self._thumb_stop.is_set() or not self.winfo_exists():
+            return
+        for iid in self._visible_iids():
+            path = self._thumb_paths.get(iid)
+            if path and iid not in self._thumb_sent:
+                self._thumb_sent.add(iid)
+                self._thumb_in.put((self._thumb_gen, iid, path))
+        self._drain_thumbs()
+        self._thumb_poll = self.after(self.THUMB_POLL_MS, self._thumb_tick)
+
+    def _drain_thumbs(self):
+        """Builds the images and puts them on their rows.
+
+        On the main thread, always - a PhotoImage cannot be created off
+        it. Only a few per tick: drawing a whole screenful at once is a
+        visible stall, while a dozen at a time fills the list in front of
+        you and leaves the window responsive.
+        """
+        for _ in range(self.THUMBS_PER_TICK):
+            try:
+                gen, iid, env = self._thumb_out.get_nowait()
+            except queue.Empty:
+                return
+            if gen != self._thumb_gen:
+                continue
+            img = make_peak_thumbnail(env, FG_TEXT)
+            if img is None:
+                continue
+            try:
+                self.listbox.item(iid, image=img)
+            except tk.TclError:
+                continue
+            # Kept, or Tk collects the image and the row goes blank.
+            self._thumbs[iid] = img
+
+    def _thumb_loop(self):
+        """The reading side, off the main thread.
+
+        compact_peak_envelope() is the expensive part - it reads the whole
+        file - and it is also where the cache lives, so a second visit to
+        a folder comes back from disk without touching the samples again.
+        """
+        while not self._thumb_stop.is_set():
+            try:
+                job = self._thumb_in.get(timeout=0.4)
+            except queue.Empty:
+                continue
+            if job is None:
+                return
+            gen, iid, path = job
+            if gen != self._thumb_gen:
+                continue
+            try:
+                env = compact_peak_envelope(path)
+            except Exception:
+                env = None
+            if env is not None:
+                self._thumb_out.put((gen, iid, env))
+
+    def _on_thumb_destroy(self, event):
+        # Fires for every child widget as well; only the window itself
+        # means the dialog is going.
+        if event.widget is not self:
+            return
+        self._thumb_stop.set()
+        self._thumb_in.put(None)
+        if self._thumb_poll is not None:
+            try:
+                self.after_cancel(self._thumb_poll)
+            except tk.TclError:
+                pass
+            self._thumb_poll = None
+
+    def _thumb_setup(self):
+        self._thumbs = {}            # iid -> PhotoImage; also the reference
+                                     # that keeps Tk from collecting it
+        self._thumb_paths = {}       # iid -> full path, audio rows only
+        self._thumb_gen = 0          # bumped per folder; stale results drop
+        self._thumb_sent = set()
+        self._thumb_in = queue.Queue()
+        self._thumb_out = queue.Queue()
+        self._thumb_stop = threading.Event()
+        self._thumb_worker = None
+        self._thumb_poll = None
+        # <Destroy> rather than hooking the confirm and cancel paths: the
+        # window can also go because its parent did, and a poll left
+        # running against a dead widget raises on the next tick.
+        self.bind("<Destroy>", self._on_thumb_destroy, add="+")
+
+    def _thumb_reset(self):
+        """Called when the folder changes. iids are positions, so row "5"
+        means something different in every folder - the generation counter
+        is what stops a thumbnail still being read for the last folder
+        from landing on an unrelated row in this one."""
+        self._thumb_gen += 1
+        self._thumbs.clear()
+        self._thumb_paths.clear()
+        self._thumb_sent.clear()
+
+
+class AudioPreviewDialog(WaveThumbnailMixin, LastClickMixin, WaveZoomMixin,
+                          FolderNavMixin, tk.Toplevel):
     def __init__(self, parent, initial_dir=None, cycle_hz=None, multi_select=False):
         super().__init__(parent)
         # cycle_hz turns this into a single-cycle browser: files are auditioned
@@ -7681,6 +7956,7 @@ class AudioPreviewDialog(LastClickMixin, WaveZoomMixin, FolderNavMixin, tk.Tople
         # that blue. FG_TEXT reads on both.
         self._wave_icon = make_wave_icon(FG_TEXT)
         self._note_icon = make_note_icon(FG_TEXT)
+        self._thumb_setup()
         # Narrower in multi mode: the panel shares its row with the order
         # list, and both expand, so the leftover width is split evenly and
         # the boundary sits wherever their REQUESTS put it. The file list
@@ -8099,6 +8375,7 @@ class AudioPreviewDialog(LastClickMixin, WaveZoomMixin, FolderNavMixin, tk.Tople
         # Runs on every folder change. Leaving the folder means leaving the
         # sample behind, so the sound must not follow into the next one.
         self.stop_preview()
+        self._thumb_reset()
         for item in self.listbox.get_children():
             self.listbox.delete(item)
         self._update_path_entry()
@@ -8176,7 +8453,13 @@ class AudioPreviewDialog(LastClickMixin, WaveZoomMixin, FolderNavMixin, tk.Tople
                                      image=icon, values=values)
             else:
                 self.listbox.insert("", tk.END, iid=str(idx), text=entry, values=values)
+            # MP3 keeps its note glyph: everything else here only reads a
+            # header, while an MP3 has to be decoded in full before there
+            # is a waveform at all.
+            if not entry.lower().endswith(".mp3"):
+                self._thumb_paths[str(idx)] = os.path.join(self.current_dir, entry)
         self._update_sort_headers()
+        self._start_thumbnails()
 
     def get_selected_entry(self):
         iid = self._active_iid(self.listbox)
@@ -8993,7 +9276,8 @@ class AudioPreviewDialog(LastClickMixin, WaveZoomMixin, FolderNavMixin, tk.Tople
 
 
 
-class ChopDialog(LastClickMixin, WaveZoomMixin, FolderNavMixin, tk.Toplevel):
+class ChopDialog(WaveThumbnailMixin, LastClickMixin, WaveZoomMixin,
+                  FolderNavMixin, tk.Toplevel):
     """All-in-one Chop window: a Browse pane (left) to find samples, a
     Selected pane (right) showing the chop order, and a shared waveform view
     with drag markers so you can add a trimmed region of a Browse sample
@@ -9092,6 +9376,7 @@ class ChopDialog(LastClickMixin, WaveZoomMixin, FolderNavMixin, tk.Toplevel):
         # that blue. FG_TEXT reads on both.
         self._wave_icon = make_wave_icon(FG_TEXT)
         self._note_icon = make_note_icon(FG_TEXT)
+        self._thumb_setup()
         self.listbox.column("#0", anchor="w", width=sc(180), stretch=True)
         self.listbox.column("length", anchor="e", width=sc(60), stretch=False)
         self.listbox.column("size", anchor="e", width=sc(65), stretch=False)
@@ -9636,6 +9921,7 @@ class ChopDialog(LastClickMixin, WaveZoomMixin, FolderNavMixin, tk.Toplevel):
         self.listbox.heading("size", text=label("Size", "size"))
 
     def refresh_list(self):
+        self._thumb_reset()
         for item in self.listbox.get_children():
             self.listbox.delete(item)
         self._update_path_entry()
@@ -9696,7 +9982,13 @@ class ChopDialog(LastClickMixin, WaveZoomMixin, FolderNavMixin, tk.Toplevel):
             else:
                 self.listbox.insert("", tk.END, iid=str(idx), text=entry,
                                      values=(format_duration(duration), format_size(size)))
+            # MP3 keeps its note glyph: everything else here only reads a
+            # header, while an MP3 has to be decoded in full before there
+            # is a waveform at all.
+            if not entry.lower().endswith(".mp3"):
+                self._thumb_paths[str(idx)] = os.path.join(self.current_dir, entry)
         self._update_sort_headers()
+        self._start_thumbnails()
 
     def _entry_at(self, index):
         if 0 <= index < len(self._entries):
@@ -22741,10 +23033,24 @@ def phrase_number(bank, pad):
     return BANKS.index(bank) * len(PADS) + (pad - 1)
 
 
+# What a synth-mode patch starts from where it should not start from the
+# device's baseline; a template may still say otherwise.
+#
+# TENV_TIME_KEYF: the device gives a new pad 255, which halves decay and
+# release with every octave up (measured). On a one-shot sample with no
+# envelope to speak of that changes nothing. A patch played up and down
+# the keyboard gets shorter and shorter towards the top, which is how a
+# piano or a plucked string behaves and not what a synth patch does unless
+# it is asked to. So these patches keep their times on every key.
+SYNTH_PRM_BASE = {"TENV_TIME_KEYF": 0}
+
+
 def render_prm(bank, pad, start_frame, size_frames, total_frames,
                template="Init", poly=None, overrides=None):
-    """The .PRM text for one pad. `poly` overrides the template's MONO_POLY."""
+    """The .PRM text for one synth-mode pad. `poly` overrides the template's
+    MONO_POLY."""
     values = dict(PRM_DEFAULTS)
+    values.update(SYNTH_PRM_BASE)
     values.update(PRM_TEMPLATES[template])
     values["PHRASE"] = phrase_number(bank, pad)
     values["START_POS"] = int(start_frame)
@@ -27167,6 +27473,7 @@ class DragGhost:
         self.tag = tk.Label(master, text="", bg=FG_TEXT, fg=BG_DARK,
                              font=ui_font(8, "bold"), padx=5, pady=1)
         self.visible = False
+        self._lifted = False
         self.w = self.h = 0
 
     def show(self, width, height, text=""):
@@ -27176,6 +27483,7 @@ class DragGhost:
         self.h = max(24, int(height))
         self.tag.config(text=text)
         self.visible = True
+        self._lifted = False
 
     def move_to(self, x_root, y_root):
         if not self.visible:
@@ -27191,9 +27499,16 @@ class DragGhost:
         left.place(x=x, y=y, width=t, height=self.h)
         right.place(x=x + self.w - t, y=y, width=t, height=self.h)
         self.tag.place(x=x + t, y=y + t)
-        for widget in self.edges:
-            widget.lift()
-        self.tag.lift()
+        # Once per drag, not once per pixel. Nothing is placed above the
+        # ghost while it is up, so the stacking order it gets on the first
+        # move holds for the rest of the drag - and restacking five
+        # children on every motion event is the kind of request storm the
+        # window manager falls behind on.
+        if not self._lifted:
+            self._lifted = True
+            for widget in self.edges:
+                widget.lift()
+            self.tag.lift()
 
     def hide(self):
         if not self.visible:
@@ -27226,6 +27541,8 @@ class CompactSlot:
     BTN_W = 24
     BTN_H = 22
     STRIPE_W = 5
+    MIX_W = 17                  # the slim layout's M and S, stacked beside the waveform
+    MIX_GAP = 2
 
     def __init__(self, parent, app, bank, pad):
         self.app = app
@@ -27323,6 +27640,36 @@ class CompactSlot:
                                             font=ui_font(8, "bold"))
         add_tooltip(self.slim_play_btn, "Play, as it will sound on the P-6.")
 
+        # Slim layout too, and only while the pattern preview plays: mute
+        # and solo for the selected pattern, stacked at the waveform's right
+        # edge. They are lit and clickable on the pads that pattern plays
+        # and greyed on the others. Mute is the pattern's own PART_MUTE. Solo
+        # mutes every other pad the pattern plays, in the pattern as well,
+        # so both are saved with it; a pad is never both.
+        self.mix_col = tk.Frame(self.wave_row, bg=BG_PANEL)
+        mix_h = (self.WAVE_H - self.MIX_GAP) // 2
+
+        def mix_button(text, command, help_text, pady):
+            btn = RoundedButton(self.mix_col, text=text, command=command,
+                                 bg=BG_INPUT, fg=FG_TEXT, parent_bg=BG_PANEL,
+                                 width=self.MIX_W, height=mix_h, radius=3,
+                                 font=ui_font(7, "bold"), state="disabled")
+            btn.pack(side="top", pady=pady)
+            add_tooltip(btn, help_text)
+            return btn
+
+        self.mute_btn = mix_button(
+            "M", lambda: self.app.toggle_pattern_mute(self.bank, self.pad),
+            "Mute this pad in the selected pattern. Part of the pattern: "
+            "saved with it, and Ctrl+Z undoes it. Ends a solo.", 0)
+        self.solo_btn = mix_button(
+            "S", lambda: self.app.toggle_pattern_solo(self.bank, self.pad),
+            "Solo: mutes every other pad the selected pattern plays. Those "
+            "mutes are part of the pattern and saved with it. Click again "
+            "for the mutes as they were before.", (sc(self.MIX_GAP), 0))
+        self._mix_state = None
+        self._mix_visible = False
+
         # Bound on every surface of the cell, including the buttons: in drag
         # mode the button row is not on screen, but the waveform, the label
         # and the frames themselves all have to answer to the gesture, or
@@ -27357,6 +27704,7 @@ class CompactSlot:
         if on == self._slim:
             return
         self._slim = on
+        self._mix_state = None
         self._layout_rows()
         self._update_wave_tip()
 
@@ -27384,9 +27732,12 @@ class CompactSlot:
         self.btn_row.pack_forget()
         self.drag_row.pack_forget()
         self.slim_play_btn.pack_forget()
+        self.mix_col.pack_forget()
         if self._slim:
             if not self._drag_mode:
                 self.slim_play_btn.pack(side="left", padx=(0, 3), before=self.wave_canvas)
+                if self._mix_visible:
+                    self.mix_col.pack(side="right", padx=(3, 0), before=self.wave_canvas)
         elif self._drag_mode:
             self.drag_row.pack(fill="x", pady=(4, 0))
         else:
@@ -27502,7 +27853,7 @@ class CompactSlot:
         self._layout_rows()
         self.outer.config(bg=BG_INPUT if on else BG_PANEL)
         for widget in (self.stripe_holder, self.body, self.drag_row, self.drag_label,
-                       self.wave_row):
+                       self.wave_row, self.mix_col):
             widget.config(bg=BG_INPUT if on else BG_PANEL)
         self.wave_canvas.config(cursor="fleur" if on else "hand2")
         self._update_wave_tip()
@@ -27584,7 +27935,10 @@ class CompactSlot:
         target of: orange for a pad being dragged onto it, green for a file
         coming in from the file manager. Same convention as the full-size
         pads, so the colour means the same thing in both views."""
-        self._drop_highlight = (color or ACCENT_ORANGE) if on else None
+        wanted = (color or ACCENT_ORANGE) if on else None
+        if wanted == self._drop_highlight:
+            return
+        self._drop_highlight = wanted
         self._apply_border()
 
     def refresh_highlight(self):
@@ -27619,14 +27973,53 @@ class CompactSlot:
             color = BORDER_LIGHT
         else:
             color = BORDER_COLOR
-        self.outer.config(highlightbackground=color, highlightcolor=color)
-        # Played by the selected pattern: the ring inside the border is
-        # tinted as well, since a 2 px green line alone is easy to miss
-        # across 48 cells. Only the frame's own background - the padding
-        # around the body - so nothing inside the cell moves.
+        # Painted only when something actually changed. .config() is a
+        # full round trip into Tcl and marks the widget for redraw even
+        # when handed the value it already holds, and the drag paths call
+        # this for all 48 cells on every motion event - so without this
+        # a drag across the grid issues thousands of pointless redraws a
+        # second, which is what leaves trailing lines behind the pointer.
         base = BG_INPUT if self._drag_mode else BG_PANEL
-        self.outer.config(bg=SELECT_GREEN if linked else base)
-        self.stripe_holder.config(bg=SELECT_GREEN if linked else base)
+        ring = SELECT_GREEN if linked else base
+        if (color, ring) != getattr(self, "_border_state", None):
+            self._border_state = (color, ring)
+            self.outer.config(highlightbackground=color, highlightcolor=color)
+            # Played by the selected pattern: the ring inside the border is
+            # tinted as well, since a 2 px green line alone is easy to miss
+            # across 48 cells. Only the frame's own background - the padding
+            # around the body - so nothing inside the cell moves.
+            self.outer.config(bg=ring)
+            self.stripe_holder.config(bg=ring)
+        # Outside the guard: this has its own, and the pattern's mutes can
+        # change while the border does not.
+        self._sync_mix_buttons()
+
+    def set_mix_visible(self, on):
+        """Shows M and S (slim layout, outside drag mode) or takes them
+        away. The app turns this on while the pattern preview plays."""
+        if on == self._mix_visible:
+            return
+        self._mix_visible = on
+        self._mix_state = None
+        self._layout_rows()
+        self._sync_mix_buttons()
+
+    def _sync_mix_buttons(self):
+        """M and S as the selected pattern has them. Called with the border,
+        which is repainted whenever the pattern, its mutes or the selection
+        change; redraws only when this pad's state did."""
+        if not self._slim or not self._mix_visible:
+            return
+        used, muted, solo = self.app.pattern_pad_state(self.bank, self.pad)
+        state = (used, muted, solo)
+        if state == self._mix_state:
+            return
+        self._mix_state = state
+        for btn, lit, color, on in ((self.mute_btn, muted, BTN_RED, used),
+                                    (self.solo_btn, solo, BTN_ORANGE, used)):
+            btn.bg_color = color if lit else BG_INPUT
+            btn.fg_color = "#FFFFFF" if lit else FG_TEXT
+            btn.config_state("normal" if on else "disabled")
 
 
 def _wrap_two_lines(font, text, avail):
@@ -28148,6 +28541,39 @@ class P6Pattern:
         """A whole empty pattern, for a slot that has none to clear."""
         return cls(blank_pattern_text())
 
+    def with_mutes(self, changes):
+        """A copy with parts muted or unmuted: `changes` is {part: bool}.
+
+        Only PART_MUTE is rewritten, in its own order and spacing, and an
+        entry that already says what is asked for keeps the value it has.
+        Returns self when nothing changes.
+        """
+        changes = {int(k): bool(v) for k, v in changes.items()}
+        out = []
+        changed = False
+        for line in self.text.splitlines(keepends=True):
+            body = line.rstrip("\r\n")
+            ending = line[len(body):]
+            m = _PATTERN_LINE_RE.match(body)
+            if m and m.group(1).strip() == "PART_MUTE":
+                value = m.group(3)
+                entries = _PATTERN_LIST_RE.findall(value)
+                new = []
+                for i, v in entries:
+                    want = changes.get(int(i))
+                    if want is not None and want != (v not in ("0", "")):
+                        v = "1" if want else "0"
+                    new.append((i, v))
+                if new != entries:
+                    changed = True
+                    trail = value[len(value.rstrip()):]
+                    rebuilt = " ".join(f"{i}={v}" for i, v in new) + trail
+                    line = f"{m.group(1)}{m.group(2)}{rebuilt}{ending}"
+            out.append(line)
+        if not changed:
+            return self
+        return P6Pattern("".join(out), source_path=self.source_path)
+
     def remap_parts(self, mapping):
         """A copy with every pad reference moved through `mapping`
         ({old_part: new_part}, applied all at once so a swap is two entries).
@@ -28323,15 +28749,16 @@ def remap_patterns(patterns, mapping):
 # a note ringing past the end of the loop comes back in at the start, the
 # way it does on the device.
 #
-# The aim is to recognise the piece, not to be a P-6: no filter, no FX, no
-# motion, and the granular part is a plain grain cloud. What it does follow
+# The aim is to recognise the piece, not to be a P-6: no FX, no motion,
+# and the granular part is a plain grain cloud. What it does follow
 # is what decides WHICH audio plays WHEN:
 #
 #   - each step's notes (PART, NOTE, VELO, LENG, SUB, PROB, MT), the
 #     pattern's TEMPO, SCALE, SHUFFLE, TRANSPOSE and PART_MUTE;
 #   - each pad's .PRM, when the device would still get it: START_POS/SIZE,
 #     LOOP, GATE, REVERSE, CHOP, C.TUNE/F.TUNE, LEVEL, PAN, the amp
-#     envelope, MONO_POLY and MUTE_GROUP;
+#     envelope, the filter (TVF_..., measured on the device: see apply_tvf),
+#     MONO_POLY and MUTE_GROUP;
 #   - the pad's own Pad6 settings: pitch (vari-speed, as exported) and
 #     force mono.
 #
@@ -28523,11 +28950,325 @@ def read_prm_values(path):
             re.findall(r"^([^\t=\r\n]+?)\s*=\s*(-?\d+)\s*$", text, re.M)}
 
 
-def _env_seconds(value):
-    """P-6 envelope time (0-255) to seconds. A curve, not a measurement:
-    small values stay snappy, 255 is a slow pad swell."""
+# ---------------------------------------------------------------------------
+# T.Env: the pad envelope
+#
+# Measured on a P-6 (tenv_calibrate.py: a steady sine, with attack, decay,
+# sustain and release set note by note and the level followed to the
+# millisecond):
+#
+#   - Every time grows with the SQUARE of its value, and a value of 0 is
+#     immediate (1-2 ms).
+#   - Decay and release are exponentials, straight lines in dB, with a
+#     time constant of 1.43 s at 255: 10 s to fall by 60 dB, which is the
+#     "10 s" of the manual. A decay heads for the sustain level with that
+#     time constant whatever the level is; a release falls from wherever
+#     the note was, and takes as long from half level as from full.
+#   - The attack is an exponential as well, one that heads for 1.28 times
+#     full level and stops on reaching full: time constant 6.75 s at 255,
+#     full level after 10.2 s. Values up to 160 were watched to the end
+#     and fit to a thousandth of full level; 192 and up were watched for
+#     4.4 s only and may be some 5 % slower than this.
+#   - SUSTAIN is the level: value / 255, as amplitude.
+#   - A one-shot (GATE 0, LOOP 0) runs attack, decay and sustain like any
+#     note. It has no release: it plays to its end whatever the key does.
+#   - TENV_MODE: 1 is ADSR (0 does the same), 2 is ADR, 3 is cyclic. For
+#     the last two a decay counts as finished after ln(256) = 5.5 of its
+#     time constants. ADR then goes into the release with the key still
+#     down; cyclic starts the attack again from the sustain level, and so
+#     on round for as long as the key is down.
+#   - TENV_TIME_KEYF shortens decay and release for higher keys and
+#     lengthens them for lower ones, around C4: at 255 they halve with
+#     every octave up, at 128 they do half of that (in octaves), at 0 the
+#     key makes no difference. The attack is never touched.
+#   - TVA_SW 0 takes the envelope off the volume: the note is at full
+#     level for as long as the key is down and stops with it. The filter
+#     still follows the envelope.
+#
+# Not measured: the granular part's attack and release, taken to follow
+# the same curves; and what a key let go in the middle of an ADR or a
+# cyclic envelope does, taken to release from where it is like any other.
+# ---------------------------------------------------------------------------
+
+ENV_ATTACK_TAU = 6.75               # seconds at 255: the attack's time constant
+ENV_ATTACK_TARGET = 1.28            # what the attack heads for, full level being 1
+ENV_FALL_TAU = 1.43                 # seconds at 255: decay and release
+ENV_TAIL = 6.9                      # time constants a release is played out for: 60 dB
+ENV_STAGE_END = math.log(256.0)     # time constants after which ADR and cyclic move on
+ENV_MODES = {2: "adr", 3: "cyclic"} # TENV_MODE; anything else is ADSR
+ENV_MIN_SECONDS = 0.002             # a shorter envelope stage counts as instant
+
+
+def _env_tau(value, at_255):
+    """P-6 envelope value (0-255) to a time constant in seconds."""
     v = min(max(int(value), 0), 255) / 255.0
-    return 8.0 * v ** 3
+    return at_255 * v * v
+
+
+def _release_seconds(release):
+    """How long a note sounds on after its key: a release never quite ends,
+    so it is played until it is 60 dB down. `release` is its time constant."""
+    return release * ENV_TAIL if release > ENV_MIN_SECONDS else 0.0
+
+
+def _adsr_held_level(t, attack, decay, sustain, mode="adsr", release=0.0):
+    """Level at time(s) `t` (seconds, scalar or array) of a key that is
+    still held: attack up to 1, then decay down to `sustain`. `attack`,
+    `decay` and `release` are time constants. `mode` is "adsr", or "adr"
+    or "cyclic", which do not stay on the sustain level (see above)."""
+    t = np.asarray(t, dtype=np.float64)
+    if attack > ENV_MIN_SECONDS:
+        level = np.minimum(1.0, ENV_ATTACK_TARGET * (1.0 - np.exp(-t / attack)))
+        full_at = -attack * math.log(1.0 - 1.0 / ENV_ATTACK_TARGET)
+    else:
+        level = np.ones_like(t)
+        full_at = 0.0
+    # A decay of (nearly) zero still takes ENV_MIN_SECONDS, so the drop to
+    # the sustain level is a short curve and not a step.
+    fall = max(decay, ENV_MIN_SECONDS)
+    if sustain < 1.0:
+        since = np.clip(t - full_at, 0.0, None)
+        level = np.where(t >= full_at, sustain + (1.0 - sustain) * np.exp(-since / fall), level)
+    if mode == "adsr":
+        return level.astype(np.float32)
+
+    after = t - (full_at + ENV_STAGE_END * fall)        # since the decay was done
+    if mode == "adr":
+        if release > ENV_MIN_SECONDS:
+            then = sustain * np.exp(-np.clip(after, 0.0, None) / release)
+        else:
+            then = np.zeros_like(t)
+    else:
+        # Cyclic: up again from the sustain level, on the attack's own
+        # curve, then the decay again, and round.
+        if attack > ENV_MIN_SECONDS:
+            rise = -attack * math.log((ENV_ATTACK_TARGET - 1.0) / (ENV_ATTACK_TARGET - sustain))
+        else:
+            rise = 0.0
+        u = np.mod(np.clip(after, 0.0, None), rise + ENV_STAGE_END * fall)
+        if attack > ENV_MIN_SECONDS:
+            up = np.minimum(1.0, ENV_ATTACK_TARGET
+                            - (ENV_ATTACK_TARGET - sustain) * np.exp(-u / attack))
+        else:
+            up = np.ones_like(t)
+        down = sustain + (1.0 - sustain) * np.exp(-np.clip(u - rise, 0.0, None) / fall)
+        then = np.where(u < rise, up, down)
+    return np.where(after >= 0.0, then, level).astype(np.float32)
+
+
+def adsr_envelope(frames, attack, decay, sustain, release, gate_s=None, mode="adsr"):
+    """Amplitude envelope of one note, float32 (frames,), at PREVIEW_SR.
+
+    Two phases, like a key. While it is held the level follows attack ->
+    decay -> sustain (or, by `mode`, what ADR and cyclic do after the
+    decay). From `gate_s` on it falls towards zero with the time constant
+    `release`, FROM THE LEVEL IT HAD REACHED at that moment, so a note let
+    go in the middle of its attack fades from there instead of going on
+    rising. `gate_s=None` is a key that is never let go (a one-shot).
+
+    `attack`, `decay` and `release` are time constants in seconds, from
+    _env_tau(); the shapes are the device's (see above).
+    """
+    t = np.arange(frames, dtype=np.float32) / PREVIEW_SR
+    held = _adsr_held_level(t, attack, decay, sustain, mode, release)
+    if gate_s is None:
+        return held.astype(np.float32)
+    since_off = t - gate_s
+    if release > ENV_MIN_SECONDS:
+        off_level = float(_adsr_held_level(gate_s, attack, decay, sustain, mode, release))
+        tail = off_level * np.exp(-np.clip(since_off, 0.0, None) / release)
+    else:
+        tail = np.zeros_like(t)
+    return np.where(since_off < 0.0, held, tail).astype(np.float32)
+
+
+# ---------------------------------------------------------------------------
+# TVF: the pad filter
+#
+# What the P-6 manual says: the types are OFF, LPF, BPF, HPF and PKG
+# (peaking); CUTOFF, RESO, KEYF, VELO_SENS and ENV_DEPTH all run 0-255; a
+# higher key, a higher velocity and the envelope each raise the cutoff from
+# the value set; and the envelope is the T.Env, the same one that shapes
+# the volume. What it does NOT say: any frequency, any Q, or the slope.
+#
+# Those were measured on a P-6 (tvf_calibrate.py: white noise through 94
+# filter settings, each divided by the same noise with the filter off):
+#
+#   - TVF_TYPE counts 1-4 in the manual's order, and every type has two
+#     poles: 12 dB/octave for LPF and HPF, 6 on each side for BPF. The
+#     same curve at two input levels 12 dB apart (checked a second time,
+#     with both levels confirmed in the recording), so nothing saturates.
+#   - CUTOFF is exponential, 4.1 Hz at 0 and one octave every 20.7 steps
+#     (within a third of a semitone from 0 to 208). Most of the lower
+#     range is below hearing: 128 is only 300 Hz.
+#   - The filter's own frequency coefficient is 2*pi*f/44100 with no
+#     correction, which lets the real cutoff run sharp near the top
+#     (CUTOFF 224 is 7.9 kHz, not 7.5), and it stops rising at 1.276:
+#     9.8 kHz, reached at about CUTOFF 235. That is at RESO 128; the
+#     ceiling's peak sits at 9.5 kHz for RESO 64 and at 11.0 kHz for 255,
+#     which this does not follow. A low-pass at CUTOFF 255 with RESO 0 is
+#     no filter at all.
+#   - KEYF 255 follows the key octave for octave and leaves C4 alone;
+#     128 does half of that.
+#   - VELO_SENS works in the same steps as CUTOFF and with the SQUARE of
+#     the velocity: 1.32 steps for each unit at velocity 127.
+#   - ENV_DEPTH does not: the envelope is added to the coefficient, which
+#     is to say in Hz, about 28 Hz for each unit at the envelope's peak.
+#     Followed through rising and falling envelopes: the cutoff stays in
+#     proportion to the envelope's level throughout (0.3 semitones off on
+#     average), on top of whatever CUTOFF, key follow and velocity give.
+#   - RESO: Q 0.82 at 0, 4.6 at 128, about 23 at 255 - see TVF_Q_TABLE.
+#   - PKG at the cutoff is twice the Q, +4.8 dB even at RESO 0.
+#
+# Not measured: the granular part's filter, taken to be the same one.
+# ---------------------------------------------------------------------------
+
+TVF_TYPES = {1: "lpf", 2: "bpf", 3: "hpf", 4: "pkg"}
+TVF_CUTOFF_MIN_HZ = 4.11            # CUTOFF 0
+TVF_CUTOFF_OCTAVES = 12.33          # the scale: this many octaves over 255 steps
+TVF_UNITS_PER_SEMITONE = 255.0 / (12.0 * TVF_CUTOFF_OCTAVES)
+TVF_DEVICE_SR = 44100.0             # the rate the device's filter runs at
+TVF_COEFF_MAX = 1.276               # where its frequency coefficient stops
+TVF_ENV_COEFF = 0.0040              # coefficient per ENV_DEPTH unit, envelope at 1
+TVF_VELO_UNITS = 1.32               # cutoff steps per VELO_SENS unit at velocity 127
+TVF_DEFAULT_VELOCITY = 100          # a step that carries no velocity
+# (RESO, Q) as measured, RESO in steps of 32; between them Q moves evenly
+# in octaves. Not one exponential: both ends rise faster than the middle.
+TVF_Q_TABLE = ((0, 0.82), (32, 1.41), (64, 2.09), (96, 3.09), (128, 4.58),
+               (160, 6.79), (192, 10.1), (224, 15.1), (255, 22.6))
+
+# What each type takes from the filter's three outputs (low, band, high).
+# Low, band and high all have a gain of Q at the cutoff. PKG is low + high
+# with twice the band: (s^2 + 2s + 1) over the filter's own denominator.
+_TVF_MIX = {"lpf": (1.0, 0.0, 0.0), "bpf": (0.0, 1.0, 0.0), "hpf": (0.0, 0.0, 1.0),
+            "pkg": (1.0, 2.0, 1.0)}
+
+
+def tvf_cutoff_hz(units, env_depth=0.0):
+    """The cutoff in Hz for a cutoff value in parameter steps (CUTOFF plus
+    whatever key follow and velocity add; one value or an array) and for
+    `env_depth`, ENV_DEPTH times the envelope's level (0-1; one value or an
+    array).
+
+    Goes the way the device does: the steps give a frequency, that
+    frequency a coefficient, the envelope is added to the coefficient, and
+    the coefficient has a ceiling. The result is where that coefficient
+    really puts the filter.
+    """
+    u = np.clip(np.asarray(units, dtype=np.float64), -255.0, 510.0) / 255.0
+    nominal = TVF_CUTOFF_MIN_HZ * 2.0 ** (u * TVF_CUTOFF_OCTAVES)
+    coeff = 2.0 * np.pi * nominal / TVF_DEVICE_SR + TVF_ENV_COEFF * np.asarray(env_depth)
+    coeff = np.minimum(coeff, TVF_COEFF_MAX)
+    hz = TVF_DEVICE_SR / np.pi * np.arcsin(coeff / 2.0)
+    return np.minimum(hz, 0.45 * PREVIEW_SR)
+
+
+def tvf_q(reso):
+    """RESO (0-255) to the filter's Q."""
+    steps = [r for r, _q in TVF_Q_TABLE]
+    octaves = [math.log2(q) for _r, q in TVF_Q_TABLE]
+    return 2.0 ** float(np.interp(min(max(reso, 0), 255), steps, octaves))
+
+
+def tvf_filter(audio, kind, cutoff_hz, q):
+    """`audio` (frames, 2) through a two-pole filter of type `kind` (a
+    value of TVF_TYPES), as a new float32 array. `cutoff_hz` is one value
+    or one per frame.
+
+    A state variable filter in its trapezoidal form: it stays stable while
+    the cutoff moves, however fast and at any Q, which a biquad with
+    swapped coefficients does not. It has to run sample by sample; numpy
+    has nothing for that and the app does not use scipy, so this is a
+    plain Python loop. Only pads with a filter pay for it.
+    """
+    frames = len(audio)
+    hz = np.broadcast_to(np.asarray(cutoff_hz, dtype=np.float64), (frames,))
+    g = np.tan(np.pi * hz / PREVIEW_SR)
+    k = 1.0 / q
+    gk = (g + k).tolist()
+    norm = (1.0 / (1.0 + g * (g + k))).tolist()
+    g = g.tolist()
+    c_low, c_band, c_high = _TVF_MIX[kind]
+
+    def run(x):
+        s1 = s2 = 0.0
+        y = []
+        add = y.append
+        for xv, gv, gkv, nv in zip(x, g, gk, norm):
+            high = (xv - gkv * s1 - s2) * nv
+            v = gv * high
+            band = v + s1
+            s1 = band + v
+            v = gv * band
+            low = v + s2
+            s2 = low + v
+            add(c_low * low + c_band * band + c_high * high)
+        return y
+
+    out = np.empty((frames, 2), dtype=np.float32)
+    out[:, 0] = run(audio[:, 0].tolist())
+    if np.array_equal(audio[:, 0], audio[:, 1]):
+        out[:, 1] = out[:, 0]           # a mono sample: one pass does both
+    else:
+        out[:, 1] = run(audio[:, 1].tolist())
+    return out
+
+
+def apply_tvf(audio, p, env, key=0.0, velocity=0, prefix=""):
+    """`audio` (frames, 2) through the filter the settings `p` describe,
+    or `audio` itself when that filter is off.
+
+    `p` is a pad's .PRM (TVF_... keys) or, with prefix "GRANU_", a
+    pattern's granular settings. `env` is the note's envelope, one value
+    per frame; `key` how many semitones above C4 the note is.
+
+    Key follow and velocity move the cutoff in its own steps: KEYF 255
+    follows the key exactly, VELO_SENS counts 1.32 steps per unit at full
+    velocity and falls with the square of the velocity. The envelope is
+    added afterwards, in Hz (see tvf_cutoff_hz).
+
+    The device's filter rings on after the note is let go, so it sits
+    behind the volume envelope there. Here it comes before it, which
+    drops that ring: a low thump on notes with a deep envelope and a low
+    CUTOFF, and nothing else.
+    """
+    kind = TVF_TYPES.get(p.get(prefix + "TVF_TYPE", 0))
+    if kind is None:
+        return audio
+
+    def val(name, default=0):
+        return min(max(p.get(prefix + name, default), 0), 255)
+
+    # Measured: a low-pass at CUTOFF 255 with RESO 0 is not a filter at its
+    # ceiling but no filter at all, the same to a hundredth of a dB as
+    # TVF_TYPE 0. Only this one setting is known to do that.
+    if kind == "lpf" and val("TVF_CUTOFF", 255) >= 255 and val("TVF_RESO") <= 0:
+        return audio
+
+    vel = min(max(velocity if velocity > 0 else TVF_DEFAULT_VELOCITY, 1), 127) / 127.0
+    units = (val("TVF_CUTOFF", 255)
+             + key * val("TVF_KEYF", 255) / 255.0 * TVF_UNITS_PER_SEMITONE
+             + val("TVF_VELO_SENS") * TVF_VELO_UNITS * vel * vel)
+    # The granular settings call it GRANU_TVF_DEPTH, the pads TVF_ENV_DEPTH.
+    depth = val("TVF_ENV_DEPTH", val("TVF_DEPTH"))
+    opened = depth * np.asarray(env, dtype=np.float64) if depth > 0 else 0.0
+    return tvf_filter(audio, kind, tvf_cutoff_hz(units, opened), tvf_q(val("TVF_RESO")))
+
+
+# Volume against velocity, measured on the device with the filter off:
+# -7.8 dB at velocity 64 and +4.2 dB at 127, both against 100, and nothing
+# above the noise floor at velocity 1. That is the square of the velocity.
+# Velocity 100, what a step carries unless it was played softer or harder,
+# keeps the level it always had here. The granular part was not measured
+# and is taken to do the same.
+VELOCITY_REF = 100
+VELOCITY_REF_GAIN = 0.862
+
+
+def velocity_gain(velocity):
+    """A note's volume factor for its velocity (1-127; 0 or less: none set)."""
+    v = min(max(velocity, 1), 127) if velocity > 0 else VELOCITY_REF
+    return VELOCITY_REF_GAIN * (v / VELOCITY_REF) ** 2
 
 
 def _pan_gains(pan):
@@ -28567,12 +29308,16 @@ class PadVoice:
         self.tune = p.get("C.TUNE", 0) + p.get("F.TUNE", 0) / 100.0
         self.level = p.get("LEVEL", 100) / 100.0
         self.pan = _pan_gains(p.get("PAN", 64))
-        self.attack = _env_seconds(p.get("TENV_ATTACK", 0))
-        self.decay = _env_seconds(p.get("TENV_DECAY", 0))
+        self.attack = _env_tau(p.get("TENV_ATTACK", 0), ENV_ATTACK_TAU)
+        self.decay = _env_tau(p.get("TENV_DECAY", 0), ENV_FALL_TAU)
         self.sustain = min(max(p.get("TENV_SUSTAIN", 255), 0), 255) / 255.0
-        self.release = _env_seconds(p.get("TENV_RELEASE", 0))
+        self.release = _env_tau(p.get("TENV_RELEASE", 0), ENV_FALL_TAU)
+        self.env_mode = ENV_MODES.get(p.get("TENV_MODE", 1), "adsr")
+        self.time_keyf = min(max(p.get("TENV_TIME_KEYF", 255), 0), 255) / 255.0
+        self.amp_env = p.get("TVA_SW", 1) != 0
         self.poly = bool(p.get("MONO_POLY", 0))
         self.mute_group = p.get("MUTE_GROUP", 0)
+        self.tvf = p.get("TVF_TYPE", 0) in TVF_TYPES
 
     def region_for(self, note, transpose=0):
         """(start, size, loop_len, speed) for `note`, or None when the note
@@ -28587,7 +29332,17 @@ class PadVoice:
             s0 = int(round(rel * n / self.chop))
             s1 = int(round((rel + 1) * n / self.chop))
             return s0, max(s1 - s0, 1), max(s1 - s0, 1), base * 2.0 ** (self.tune / 12.0)
+        # The P-6 reads a sample at most eight times as fast as it is
+        # (WT_DEVICE_MAX_UP, measured on the hardware). The key, the
+        # pattern's transpose and the pad's tuning all spend that one
+        # budget; the pad's Pad6 pitch is in `base` and moves it.
+        # A note past the ceiling is not held there: the device drops it
+        # by whole octaves until it fits (checked by ear on the hardware,
+        # one and two octaves over). In a chord C6-F6-A6 on a pad tuned +8
+        # the F and the A sound below the C.
         semis = rel + transpose + self.tune
+        while semis > WT_DEVICE_MAX_UP:
+            semis -= 12
         return self.start, self.size, self.loop_len, base * 2.0 ** (semis / 12.0)
 
     def render(self, note, velocity, gate_s, cut_s, transpose=0):
@@ -28601,13 +29356,22 @@ class PadVoice:
             return None
         sr = PREVIEW_SR
         natural = size / speed / sr         # seconds the region plays once
-        release = self.release if (self.gate or self.loop) else 0.0
+        # Key follow, the filter's and the envelope's, goes by the key
+        # played, not by the pad's tuning. On a chopped pad the note picks a
+        # slice and is no pitch.
+        key = 0 if self.chop > 1 else (
+            (note if note >= 0 else PREVIEW_ROOT_NOTE) - PREVIEW_ROOT_NOTE + transpose)
+        # Time key follow: decay and release, never the attack.
+        quick = 2.0 ** (-key / 12.0 * self.time_keyf)
+        # With the envelope off the volume (TVA_SW 0) a note ends with its key.
+        release = self.release * quick if ((self.gate or self.loop) and self.amp_env) else 0.0
         # LOOP on a chopped pad loops the slice the note plays, like
         # the device: it keeps repeating through the release.
+        tail = _release_seconds(release)
         if self.loop:
-            length = gate_s + release
+            length = gate_s + tail
         elif self.gate:
-            length = min(natural, gate_s + release)
+            length = min(natural, gate_s + tail)
         else:
             length = natural
         length = min(length, cut_s, PREVIEW_MAX_VOICE_SECONDS)
@@ -28635,29 +29399,34 @@ class PadVoice:
         frac = (pos - i0).astype(np.float32)[:, None]
         out = self.audio[i0] * (1.0 - frac) + self.audio[i1] * frac
 
-        env = self._envelope(frames, gate_s, release)
-        vel = 0.35 + 0.65 * (min(max(velocity, 1), 127) / 127.0) if velocity > 0 else 0.85
+        if self.tvf:
+            out = apply_tvf(out, self.prm, self._adsr(frames, gate_s, quick), key, velocity)
+        env = self._envelope(frames, gate_s, quick)
+        vel = velocity_gain(velocity)
         gain = env * (self.level * vel)
         out[:, 0] *= gain * self.pan[0] * math.sqrt(2)
         out[:, 1] *= gain * self.pan[1] * math.sqrt(2)
         return out
 
-    def _envelope(self, frames, gate_s, release):
+    def _adsr(self, frames, gate_s, quick=1.0):
+        """The note's T.Env as the device has it: this moves the filter,
+        and with the click fades of _envelope() on top, the volume.
+        `quick` is what time key follow makes of decay and release for the
+        key played."""
+        decay, release = self.decay * quick, self.release * quick
+        # A one-shot plays to its end whatever the key does, so there is no
+        # note-off: attack, decay and sustain shape it like any other note
+        # (measured), and a release only comes where the mode brings one.
+        held = self.gate or self.loop
+        return adsr_envelope(frames, self.attack, decay, self.sustain, release,
+                             gate_s if held else None, self.env_mode)
+
+    def _envelope(self, frames, gate_s, quick=1.0):
         sr = PREVIEW_SR
-        t = np.arange(frames, dtype=np.float32) / sr
-        env = np.ones(frames, dtype=np.float32)
-        if self.attack > 0.002:
-            env = np.minimum(env, t / self.attack)
-        if self.gate or self.loop:
-            if self.decay > 0.002 and self.sustain < 1.0:
-                d = np.clip((t - self.attack) / self.decay, 0.0, 1.0)
-                env *= 1.0 - (1.0 - self.sustain) * d
-            elif self.sustain < 1.0:
-                env *= np.where(t > self.attack, self.sustain, 1.0).astype(np.float32)
-            if release > 0.002:
-                env *= np.clip(1.0 - (t - gate_s) / release, 0.0, 1.0)
-            else:
-                env *= (t < gate_s)
+        if self.amp_env:
+            env = self._adsr(frames, gate_s, quick)
+        else:
+            env = np.ones(frames, dtype=np.float32)
         # A few milliseconds of fade at both ends: a slice or a cut note
         # starting or stopping mid-waveform would click.
         edge = min(int(0.002 * sr), frames // 2)
@@ -28675,9 +29444,9 @@ class PadVoice:
         not turn into a buzz at the grain rate. Close to how the granular
         part moves and sounds, not the device's engine."""
         sr = PREVIEW_SR
-        release = _env_seconds(g.get("GRANU_TENV_RELEASE", 0))
-        attack = _env_seconds(g.get("GRANU_TENV_ATTACK", 0))
-        length = min(gate_s + release, cut_s, PREVIEW_MAX_VOICE_SECONDS)
+        release = _env_tau(g.get("GRANU_TENV_RELEASE", 0), ENV_FALL_TAU)
+        attack = _env_tau(g.get("GRANU_TENV_ATTACK", 0), ENV_ATTACK_TAU)
+        length = min(gate_s + _release_seconds(release), cut_s, PREVIEW_MAX_VOICE_SECONDS)
         frames = int(length * sr)
         n = len(self.audio)
         if frames < 2 or n < 16:
@@ -28711,21 +29480,16 @@ class PadVoice:
         # A Hann window summed at this overlap is about overlap / 2 high.
         gain = min(max(g.get("GRANU_LEVEL", 100), 0), 127) / 100.0 / max(overlap / 2.0, 1.0)
         out = out[:frames] * gain
-        t = np.arange(frames, dtype=np.float32) / sr
-        env = np.ones(frames, dtype=np.float32)
-        if attack > 0.002:
-            env = np.minimum(env, t / attack)
-        if release > 0.002:
-            env *= np.clip(1.0 - (t - gate_s) / release, 0.0, 1.0)
-        else:
-            env *= (t < gate_s)
-        vel = 0.35 + 0.65 * (min(max(velocity, 1), 127) / 127.0) if velocity > 0 else 0.85
+        env = adsr_envelope(frames, attack, 0.0, 1.0, release, gate_s)
+        out = apply_tvf(out, g, env, rel, velocity, prefix="GRANU_")
+        vel = velocity_gain(velocity)
         return out * (env * vel)[:, None]
 
 
-def _play_looped_from(data, samplerate, loop_start):
+def _play_looped_from(data, samplerate, loop_start, start=0):
     """Like sd.play(data, loop=True), except that every repeat starts at
-    `loop_start` instead of at 0, so a lead-in plays once. Goes through
+    `loop_start` instead of at 0, so a lead-in plays once. `start` is the
+    frame to begin at, for taking over from a buffer that was playing. Goes through
     sounddevice's own play() bookkeeping, so sd.stop() and sd.get_stream()
     work as after sd.play(). If that internal API is not there (another
     sounddevice version), it loops from `loop_start` only."""
@@ -28733,7 +29497,7 @@ def _play_looped_from(data, samplerate, loop_start):
         ctx = sd._CallbackContext(loop=True)
         ctx.frames = ctx.check_data(data, None, None)
         n = ctx.frames
-        pos = 0
+        pos = min(max(int(start), 0), n - 1)
 
         def callback(outdata, frames, time_info, status):
             nonlocal pos
@@ -28758,10 +29522,13 @@ def render_pattern(pattern, voice_for, rng=None):
     """Renders one loop of `pattern`.
 
     `voice_for(bank, pad)` returns the PadVoice for a pad, or None when the
-    pad is empty. Returns (buffer (frames, 2) float32, step_seconds,
-    info dict with "missing" pads, "notes" played, "chopped" pads and
-    "loop_start"). The buffer holds two passes: play it from the start
-    and loop from "loop_start" on.
+    pad is empty. Parts the pattern mutes are left out; a solo in the app
+    is written into those mutes, so there is nothing else to tell this.
+
+    Returns (buffer (frames, 2) float32, step_seconds, info dict with
+    "missing" pads, "notes" played, "silenced" notes (muted), "chopped"
+    pads and "loop_start"). The buffer holds two
+    passes: play it from the start and loop from "loop_start" on.
     """
     rng = rng or random.Random()
     tempo = pattern.tempo if pattern.tempo > 0 else 120.0
@@ -28795,10 +29562,13 @@ def render_pattern(pattern, voice_for, rng=None):
                 chopped.add(where)
         return voices[where]
 
+    silenced = 0
+
     # Every hit with its time, then the retrigger cuts, then the audio.
     hits = []
     for n in notes:
         if n["part"] in pattern.muted_parts:
+            silenced += 1
             continue
         # Above 10 is a trigger condition, not a probability: always plays.
         prob = min(n["prob"], PATTERN_PROB_FULL) / float(PATTERN_PROB_FULL)
@@ -28843,13 +29613,22 @@ def render_pattern(pattern, voice_for, rng=None):
     intro = np.zeros((total, 2), dtype=np.float32)
     body = np.zeros((total, 2), dtype=np.float32)
     played = 0
+    # A pattern repeats itself: the same pad, note, velocity and length come
+    # round again and again, and render the same audio every time. Each is
+    # rendered once - a pad with a filter is slow enough for it to matter.
+    rendered = {}
     for h in hits:
         n, v = h["note"], h["voice"]
         cut = h.get("cut", PREVIEW_MAX_VOICE_SECONDS)
-        if n["part"] == GRANULAR_PART:
-            audio = v.render_grains(n["note"], n["velo"], h["gate"], cut, granular)
-        else:
-            audio = v.render(n["note"], n["velo"], h["gate"], cut, transpose)
+        same = (n["part"], n["note"], n["velo"], h["gate"], cut)
+        if same not in rendered:
+            if n["part"] == GRANULAR_PART:
+                rendered[same] = v.render_grains(n["note"], n["velo"], h["gate"],
+                                                 cut, granular)
+            else:
+                rendered[same] = v.render(n["note"], n["velo"], h["gate"], cut,
+                                          transpose)
+        audio = rendered[same]
         if audio is None:
             continue
         played += 1
@@ -28870,7 +29649,7 @@ def render_pattern(pattern, voice_for, rng=None):
     if peak > 0.95:
         buf *= 0.95 / peak
     return buf, step_s, {"missing": missing, "notes": played, "chopped": chopped,
-                         "loop_start": total}
+                         "silenced": silenced, "loop_start": total}
 
 
 def load_pad_voice(state, force_mono=False):
@@ -29518,6 +30297,12 @@ class P6ManagerApp:
         self.pattern_panel = None
         # The pattern being previewed: slot, stream, timing, playhead timer.
         self._pattern_preview = None
+        # Solos, per pattern slot: {"pads": {(bank, pad)}, "before": the parts
+        # that were muted before the solo, "pattern": the pattern as the
+        # solo left it}. A pattern file has mutes and no solo, so a solo is
+        # written as mutes on every other pad; this only remembers which
+        # pads are lit and what to go back to. See _solo_of().
+        self._pattern_solo = {}
         self.pattern_sync_var = tk.BooleanVar(
             value=bool(load_config().get("pattern_sync", False)))
 
@@ -31984,6 +32769,13 @@ class P6ManagerApp:
     def _highlight_bank_target(self, hovered, source):
         if hovered == source:
             hovered = None
+        # The pointer crosses a row boundary a handful of times in a drag
+        # and sits still in between, so nearly every motion event asks for
+        # the highlight that is already on screen. Answering those by
+        # walking 48 cells and 8 labels is the bulk of a drag's work.
+        if hovered == getattr(self, "_bank_hover", "\x00"):
+            return
+        self._bank_hover = hovered
         for (bank, _pad), cell in self.overview_slots.items():
             cell.set_drop_highlight(bank == hovered)
         for bank, label in self.overview_bank_labels.items():
@@ -32277,10 +33069,14 @@ class P6ManagerApp:
 
     def highlight_drag_target(self, x_root, y_root, source):
         hovered = self.compact_cell_at_screen_pos(x_root, y_root)
+        if (hovered, source) == getattr(self, "_pad_hover", "\x00"):
+            return
+        self._pad_hover = (hovered, source)
         for key, cell in self.overview_slots.items():
             cell.set_drop_highlight(key == hovered and key != source)
 
     def clear_drag_highlights(self):
+        self._pad_hover = "\x00"
         for cell in self.overview_slots.values():
             cell.set_drop_highlight(False)
 
@@ -32353,8 +33149,8 @@ class P6ManagerApp:
                     "the pads (double-click a pattern does the same). Chopped pads "
                     "play their slices, keyboard notes play pitched, and each pad's "
                     "P-6 settings (start/end, loop, gate, reverse, tuning, level, "
-                    "pan, envelope, mono) are followed when its .PRM goes along. "
-                    "No filter, effects or knob motion: it is for recognising a "
+                    "pan, envelope, filter, mono) are followed when its .PRM goes "
+                    "along. No effects or knob motion: it is for recognising a "
                     "pattern, not an exact copy of the P-6. Picking another pattern "
                     "while it plays switches to that one.")
         add_tooltip(self.pattern_clear_btn,
@@ -32493,10 +33289,15 @@ class P6ManagerApp:
         else:
             self.play_pattern_preview(self.selected_pattern)
 
-    def play_pattern_preview(self, slot):
+    def play_pattern_preview(self, slot, resume=False):
         """Renders `slot`'s pattern with the samples now on the pads and
         loops it. The whole loop is rendered first, so the timing is the
-        buffer's and never a timer's."""
+        buffer's and never a timer's. `resume` takes over from this slot's
+        running preview where that is in the loop, instead of from step 1:
+        a mute or a solo changed and the pattern should just carry on."""
+        running = self._pattern_preview
+        if not (resume and running is not None and running["slot"] == slot):
+            running = None
         pat = self.patterns.get(slot) if slot else None
         if pat is None or pat.is_empty:
             self.show_status("That pattern has no notes to play.", kind="info")
@@ -32515,28 +33316,43 @@ class P6ManagerApp:
             except Exception as _e:
                 _swallowed(_e, "P6ManagerApp.play_pattern_preview")
         missing = ", ".join(f"{b}{p}" for b, p in sorted(info["missing"]))
-        if not info["notes"]:
+        # Everything muted is not nothing to play: the loop keeps running,
+        # silent, so that taking a mute off is heard at once.
+        if not info["notes"] and not info["silenced"]:
             self.stop_pattern_preview()
             self.show_status(f"Pattern {label} plays only empty pads"
                              + (f" ({missing})." if missing else "."), kind="warning")
             return
         self.stop_pattern_preview(stop_audio=False)
         self.stop_playback_waveform()
+        started, at = time.monotonic(), 0
+        if running is not None:
+            # The same place in the loop: the first pass while that is still
+            # playing, the looping pass after it.
+            started = running["start"]
+            loop = info["loop_start"]
+            at = int((time.monotonic() - started) * PREVIEW_SR)
+            if at >= loop:
+                at = loop + (at - loop) % max(len(buf) - loop, 1)
         try:
-            _play_looped_from(buf, PREVIEW_SR, info["loop_start"])
+            _play_looped_from(buf, PREVIEW_SR, info["loop_start"], at)
             stream = sd.get_stream()
         except Exception as e:
             dark_showerror("Playback Error", str(e))
             return
         self._pattern_preview = {
-            "slot": slot, "stream": stream, "start": time.monotonic(),
+            "slot": slot, "stream": stream, "start": started,
             "step_s": step_s, "steps": max(1, pat.length), "after": None,
             "step": None,
         }
-        msg = f"Playing pattern {label} at {pat.tempo:g} BPM"
-        if missing:
-            msg += f" - empty pads: {missing}"
-        self.show_status(msg + ".", kind="warning" if missing else "success")
+        self._sync_mix_visibility()
+        if not info["notes"]:
+            self.show_status(f"Pattern {label}: every note is muted.", kind="warning")
+        elif running is None:
+            msg = f"Playing pattern {label} at {pat.tempo:g} BPM"
+            if missing:
+                msg += f" - empty pads: {missing}"
+            self.show_status(msg + ".", kind="warning" if missing else "success")
         self._refresh_patterns_ui()
         self._pattern_preview_tick()
 
@@ -32587,6 +33403,125 @@ class P6ManagerApp:
         if self._patterns_on_screen():
             self.pattern_info.show_step(p["slot"], None)
         self._refresh_patterns_ui()
+        # When idle, not now: play_pattern_preview() stops the old preview
+        # on its way to starting the new one, and the buttons must not blink
+        # off and on for that.
+        self.root.after_idle(self._sync_mix_visibility)
+
+    # ----- mute and solo ---------------------------------------------------
+
+    def _sync_mix_visibility(self):
+        """M and S are on the pads exactly while the pattern preview plays:
+        they act on what is heard, and with nothing playing they would be
+        96 buttons with nothing to say."""
+        on = self._pattern_preview is not None and self._patterns_on_screen()
+        for cell in self.overview_slots.values():
+            cell.set_mix_visible(on)
+
+    def _solo_of(self, slot):
+        """The solo on `slot`'s pattern, or None. A solo holds only as long
+        as the pattern is the very one the solo produced: any other change
+        to it - a mute by hand, an undo, pads moved - ends the solo and
+        leaves the mutes as they then are."""
+        entry = self._pattern_solo.get(slot)
+        if entry is not None and entry["pattern"] is not self.patterns.get(slot):
+            del self._pattern_solo[slot]
+            entry = None
+        return entry
+
+    @staticmethod
+    def _pattern_parts_on_pad(pat, bank, pad):
+        """The parts of `pat` that sound from this pad: the pad's own part
+        when the pattern has notes for it, and the granular part when that
+        reads this pad's sample."""
+        parts = []
+        part = part_for_pad(bank, pad)
+        if part in pat.part_counts:
+            parts.append(part)
+        if pat.granular_count and pad_for_part(pat.granular_source) == (bank, pad):
+            parts.append(GRANULAR_PART)
+        return parts
+
+    def pattern_pad_state(self, bank, pad):
+        """(played, muted, soloed) for a pad's M and S buttons: whether the
+        selected pattern plays the pad, whether it mutes all it plays from
+        it, and whether the pad is soloed in it."""
+        slot = self.selected_pattern
+        pat = self.patterns.get(slot) if slot else None
+        parts = self._pattern_parts_on_pad(pat, bank, pad) if pat is not None else []
+        muted = bool(parts) and all(p in pat.muted_parts for p in parts)
+        solo = self._solo_of(slot) if parts else None
+        return bool(parts), muted, bool(solo) and (bank, pad) in solo["pads"]
+
+    def toggle_pattern_mute(self, bank, pad):
+        """Mutes or unmutes a pad in the selected pattern. This is the
+        pattern's own PART_MUTE, what the device has: it is undoable, marks
+        the patterns as changed and goes out with them. A mute set by hand
+        ends a solo: the mutes stay as the solo left them, plus this one."""
+        slot = self.selected_pattern
+        pat = self.patterns.get(slot) if slot else None
+        parts = self._pattern_parts_on_pad(pat, bank, pad) if pat is not None else []
+        if not parts:
+            return
+        mute = not all(p in pat.muted_parts for p in parts)
+        new = pat.with_mutes({p: mute for p in parts})
+        if new is pat:
+            return
+        self._push_undo()
+        self.patterns[slot] = new
+        self._patterns_dirty = True
+        self._pattern_solo.pop(slot, None)
+        # Said first: if this muted the last pad that still sounded, the
+        # preview says so, and that is the line to be left standing.
+        self.show_status(f"{'Muted' if mute else 'Unmuted'} {bank}{pad} in pattern "
+                         f"{pattern_slot_label(slot)}.")
+        self._pattern_mix_changed()
+
+    def toggle_pattern_solo(self, bank, pad):
+        """Solos a pad in the selected pattern, or takes its solo off.
+
+        A pattern file has no solo, so a solo is written as what it means:
+        the soloed pads unmuted and every other pad the pattern plays
+        muted. That is a change to the pattern like any mute - undoable,
+        saved, sent to the device. Taking the last solo off puts back the
+        mutes from before the first one."""
+        slot = self.selected_pattern
+        pat = self.patterns.get(slot) if slot else None
+        if pat is None or not self._pattern_parts_on_pad(pat, bank, pad):
+            return
+        entry = self._solo_of(slot)
+        pads = set(entry["pads"]) if entry else set()
+        before = entry["before"] if entry else frozenset(pat.muted_parts)
+        pads.symmetric_difference_update({(bank, pad)})
+        played = set(pat.part_counts) | ({GRANULAR_PART} if pat.granular_count else set())
+        if pads:
+            heard = {p for where in pads for p in self._pattern_parts_on_pad(pat, *where)}
+            new = pat.with_mutes({p: p not in heard for p in played})
+        else:
+            new = pat.with_mutes({p: p in before for p in played})
+        if new is not pat:
+            self._push_undo()
+            self.patterns[slot] = new
+            self._patterns_dirty = True
+        label = pattern_slot_label(slot)
+        if pads:
+            self._pattern_solo[slot] = {"pads": pads, "before": before, "pattern": new}
+            names = ", ".join(f"{b}{p}" for b, p in sorted(pads))
+            self.show_status(f"Solo {names} in pattern {label}: every other pad is muted, "
+                             f"and saved that way.", kind="info")
+        else:
+            self._pattern_solo.pop(slot, None)
+            self.show_status(f"Solo off in pattern {label}: the mutes are as before it.",
+                             kind="info")
+        self._pattern_mix_changed()
+
+    def _pattern_mix_changed(self):
+        """After a mute or a solo: the buttons, the card, and the preview,
+        which carries on from where it is with the new mix."""
+        self._refresh_pattern_links()
+        running = self._pattern_preview
+        if running is not None:
+            self.play_pattern_preview(running["slot"], resume=True)
 
     def clear_selected_pattern(self):
         slot = self.selected_pattern
