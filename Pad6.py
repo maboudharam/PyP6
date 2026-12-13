@@ -30253,6 +30253,8 @@ class P6ManagerApp:
         self.root.bind_all("<Control-z>", lambda e: self.undo())
         self.root.bind_all("<Control-Shift-Z>", lambda e: self.redo())
         self.root.bind_all("<Control-y>", lambda e: self.redo())
+        self.root.bind_all("<Control-q>", lambda e: self.quit_app())
+        self.root.protocol("WM_DELETE_WINDOW", self.quit_app)
         self.root.minsize(MAIN_MIN_W, MAIN_MIN_H)
         self.root.geometry(f"{MAIN_MIN_W}x{MAIN_MIN_H}")
         # Same reason as the dialogs, and one more: a bare "WxH" geometry
@@ -33238,6 +33240,16 @@ class P6ManagerApp:
         for cell in self.overview_slots.values():
             cell.refresh_highlight()
         self._refresh_patterns_ui()
+
+    def quit_app(self):
+        """Ctrl+Q and the window's close button: asks first when patterns
+        on screen have unsaved changes."""
+        if self._patterns_dirty and self.patterns and not dark_askyesno(
+                "Quit?",
+                "The patterns on screen have changes that were not saved. "
+                "Quit anyway?", parent=self.root):
+            return
+        self.root.destroy()
 
     def _set_patterns_dirty(self, dirty):
         self._patterns_dirty = dirty
