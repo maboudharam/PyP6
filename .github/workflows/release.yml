@@ -285,7 +285,7 @@ jobs:
     name: Build linux-x64 AppImage
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0
       - name: Build
@@ -294,7 +294,7 @@ jobs:
           ./packaging/appimage/build.sh
       - name: Smoke test on several distros
         run: ./packaging/appimage/smoke-test.sh out/*.AppImage
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: linux-x64-appimage
           path: out/*
