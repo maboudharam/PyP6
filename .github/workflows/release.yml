@@ -51,9 +51,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # 3.13: the 3.14 installer ships Tcl/Tk 9, which breaks drag & drop.
           - os: windows-latest
             platform: windows-x64
-            python: "3.14"
+            python: "3.13"
           - os: ubuntu-22.04        # oldest supported glibc = widest reach
             platform: linux-x64
             python: "3.14"
@@ -70,12 +71,12 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           # All history and tags, to name the build after the release tags.
           fetch-depth: 0
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python }}
 
@@ -269,7 +270,7 @@ jobs:
           esac
           ls -la out
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: ${{ matrix.platform }}
           path: out/*
@@ -296,14 +297,14 @@ jobs:
       # The tag's message is the release description. actions/checkout
       # turns a pushed annotated tag into a plain one, so it is fetched
       # again here; a tag that does not exist yet (Run workflow) is skipped.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           sparse-checkout: .github/release-notes
       - name: Fetch the tag with its message
         run: |
           git fetch --force origin "refs/tags/$RELEASE_TAG:refs/tags/$RELEASE_TAG" 2>/dev/null \
             || echo "Tag $RELEASE_TAG is not on GitHub yet - it is created with the release"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           path: out
           merge-multiple: true
